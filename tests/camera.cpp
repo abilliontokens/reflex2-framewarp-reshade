@@ -1,3 +1,4 @@
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
@@ -19,6 +20,9 @@ static bool test_get_timing(int &value)
 #include "hud.h"
 #include "base_cap_tests.h"
 #include "spaced_2x_tests.h"
+#include "marker_tests.h"
+#include "gun_tests.h"
+#include "sight_tests.h"
 using namespace views;
 static uintptr_t passthrough(uint8_t *,uint8_t *out){return uintptr_t(out);}
 static void *copy_camera(void *frame,void *cam)
@@ -234,5 +238,9 @@ int main(int argc, char **argv)
 		assert(fabs(out-pivot[i])<.00001);
 	}
 	puts("PASS late matrix update preserves off-centre anchor");
+	marker_tests::test_read();
 	test_hud();
+	marker_tests::test_step();
+	gun_tests::test_mask();
+	sight_tests::test_sight();
 }

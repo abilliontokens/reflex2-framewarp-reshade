@@ -76,7 +76,9 @@ The big counter shows Frame Warp ON or OFF and the requested input delay. The re
 | F10 makes no visible difference | Check both **in-game** graphics switches, close the ReShade menu and test while turning in gameplay. |
 | Bright outlines or trails around objects | Compare with **Frame generation** off in ReShade, then try **Spaced** with it on. Keep the in-game switch on. |
 | Smearing at the screen edges | Fast turns expose areas outside the rendered picture. Try a higher base FPS or adjust Draw ahead, Input delay or Edge blur. |
-| Hands or held items jitter | Check **Advanced → Gun held still** and any `framewarp-gun.txt` override. The default first-person exclusion is 0.75 m. |
+| Hands or held items jitter | Check **Advanced → Gun held still** and any `framewarp-gun.txt` override. |
+| A holographic sight drags behind the gun | Check **Advanced → Sights held still**. It needs game version 2.51 and SDR, with **Extra frames** off. |
+| Quest or vehicle markers slide as you turn | Check **Advanced → Markers move with the scene**. It needs game version 2.51 and SDR, with **Extra frames** off. |
 | HUD or minimap moves with the scene | Check for `dxcompiler.dll` and `dxil.dll` and look for HUD messages in `ReShade.log`. [HDR and RenoDX](#hdr-and-renodx) |
 | Extra frames stay off | Disable ReShade's Frame generation option and close the menu. RTSS and OBS Game Capture can also block Extra frames. |
 
