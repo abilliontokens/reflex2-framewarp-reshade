@@ -18,7 +18,7 @@ struct Run
 		const D3D12_COMMAND_QUEUE_DESC q = {};
 		assert(SUCCEEDED(g_device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue))));
 		assert(SUCCEEDED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
-		D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+		D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 7, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 		assert(SUCCEEDED(g_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&views))));
 		for (const bool up : {true, false})
 		{
@@ -36,7 +36,7 @@ struct Run
 	}
 	// The mask of one frame: a row of its pixels, 1 where they are left out of the warp.
 	std::array<bool, W> operator()(const Frame &frame, const std::array<float, W> &metres, const std::array<float, W> &moved, bool with_motion = true,
-		float nearest = .75f, float reach = 2.5f)
+		float nearest = .75f, float reach = 2.5f, float behind = 0, int wider = 0)
 	{
 		using DirectX::PackedVector::XMConvertFloatToHalf;
 		for (int y = 0; y < H; y++)
@@ -67,7 +67,7 @@ struct Run
 			barrier = transition(in[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST, REST);
 			list->ResourceBarrier(1, &barrier);
 		}
-		assert(work_out_mask(list.Get(), views.Get(), 0, frame, in[0].Get(), with_motion ? in[1].Get() : nullptr, nearest, reach));
+		assert(work_out_mask(list.Get(), views.Get(), 0, frame, in[0].Get(), with_motion ? in[1].Get() : nullptr, nearest, reach, behind, wider));
 		auto barrier = transition(g_mask.Get(), REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
 		list->ResourceBarrier(1, &barrier);
 		tex.pResource = g_mask.Get();
@@ -196,6 +196,30 @@ static void test_mask()
 	frame = next(.12, 0);
 	frame.has_motion = false;
 	expect(run(frame, metres, vectors(frame)), HANDS, "vectors without the camera");
+	// Wider than the gun, by the pixels asked for.
+	frame = next(0, 0);
+	expect(run(frame, metres, vectors(frame), true, .75f, 0, 0, 3), HANDS + 3, "wider");
+	// The gun has swayed 12 pixels to the right in a turn: halfway between the frames it was 6 to the left, and what it
+	// has moved on to since is scene there. (And once more for the frame's own picture.)
+	frame = next(.12, 0);
+	moved = vectors(frame);
+	auto swayed = metres;
+	for (int x = 0; x < W; x++)
+	{
+		const bool gun = x >= 40 && x < 60;
+		swayed[x] = gun ? .4f : 30.f;
+		moved[x] = gun ? -12.f : scene(frame, x, 30);
+	}
+	for (const int wider : {0, 2})
+	{
+		held = run(frame, swayed, moved, true, .75f, 2.5f, .5f, wider);
+		for (int x = 0; x < W; x++)
+			assert(held[x] == (x >= 34 - wider && x < 54 + wider));
+		held = run(frame, swayed, moved, true, .75f, 2.5f, 0, wider);
+		for (int x = 0; x < W; x++)
+			assert(held[x] == (x >= 40 - wider && x < 60 + wider));
+	}
+	puts("PASS D3D12 the gun's mask as wide as asked for, and where the gun is in a generated picture");
 	puts("PASS D3D12 a gun's long barrel told from a wall as near, standing, walking, stopped, moved and put away");
 }
 }

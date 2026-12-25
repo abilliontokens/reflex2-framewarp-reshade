@@ -3619,6 +3619,14 @@ static void redirect_all()
 
 // --- The warp, at the present --------------------------------------------------
 
+// Clean fast turns (see g_clean). How much of a turn of `by` past the drawn camera is shown, on one axis: up to `most`,
+// the last half of it ever more slowly. A frame drawn ahead by `lead` may be turned back by that much more: when the
+// mouse stops, the view stops with it.
+static double held_turn(double by, double lead, double most)
+{
+	const double knee = most * 0.5 + (by * lead < 0 ? std::fabs(lead) : 0.0), size = std::fabs(by);
+	return size <= knee ? by : std::copysign(knee + most * 0.5 * std::tanh((size - knee) / (most * 0.5)), by);
+}
 // One warp's own things: there are four, used in turn.
 struct Own
 {
@@ -3662,6 +3670,8 @@ struct Own
 	double pos[3] = {};
 	// How far ahead of the game's own camera the frame was drawn.
 	double lead[2] = {};
+	// Clean fast turns: how far the picture may be moved (in radians; 0: any distance).
+	double clean = 0;
 	// One of the add-on's own frames between the game's (not counted with the warps of the game's frames).
 	bool extra = false;
 	// The three pictures of the pass that works out the HUD's cover, as the card is shown them.
@@ -3775,8 +3785,7 @@ static const char MASK_SOURCE[] =
 	"Texture2D<float> depth : register(t0);\n"
 	"Texture2D<float2> motion : register(t1);\n"
 	"Texture2D<float2> before : register(t2);\n"
-	"RWTexture2D<float> mask : register(u0);\n"
-	"RWTexture2D<float2> found : register(u1);\n"
+	"RWTexture2D<float2> found : register(u0);\n"
 	"cbuffer how : register(b0) { row_major float4x4 to_before; float2 size; float2 scale; float a; float b; float nearest; float reach; uint known; };\n"
 	// How far a point of the picture has come since the frame before, in pixels, if it stands still in the world.
 	"float2 went(float2 ndc, float d)\n"
@@ -3789,7 +3798,6 @@ static const char MASK_SOURCE[] =
 	"{\n"
 	"	float d = depth[id.xy];\n"
 	"	float z = d != a ? b / (d - a) : -1.0;\n"
-	"	bool held = z > 0.0 && z < nearest;\n"
 	"	float stay = 0.0;\n"
 	"	if (z > 0.0 && z < reach && all(float2(id.xy) < size))\n"
 	"	{\n"
@@ -3802,11 +3810,49 @@ static const char MASK_SOURCE[] =
 	"		if (abs(last.y - z) < 0.15 * z) stay = last.x;\n"
 	"		if (goes > 1.0 && stays < 0.5 * goes) stay = 1.0;\n"
 	"		else if (stays > 1.0 && goes < 0.5 * stays) stay = 0.0;\n"
-	"		held = held || stay > 0.5;\n"
 	"	}\n"
-	"	mask[id.xy] = held ? 1.0 : 0.0;\n"
-	"	found[id.xy] = float2(stay, z);\n"
+	"	found[id.xy] = float2(z > 0.0 && z < nearest ? 1.0 : stay, z);\n"
 	"}\n";
+// The mask itself, from what that step found. (Asked for on 2026-12-25: a ghost of the gun beside the gun in a turn.)
+// A few pixels wider than the gun: the frame is drawn at a part of the screen's size, and the soft rim that is made of
+// the gun's edge reaches past the pixels its depth has. Left out of the mask, that rim went with the scene and stood
+// beside the gun as a line of its colour. And where the gun is in this picture: one that frame generation made is of a
+// moment before its frame's (by `behind` of a frame), and the gun, which sways in a turn, was somewhere else then.
+static const char SPREAD_SOURCE[] =
+	"Texture2D<float2> found : register(t0);\n"
+	"Texture2D<float2> motion : register(t1);\n"
+	"RWTexture2D<float> mask : register(u0);\n"
+	"cbuffer how : register(b0) { float2 size; float2 scale; float behind; int wider; };\n"
+	"static const int2 ways[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)};\n"
+	"bool held(int2 p) { return all(p >= 0) && all(p < int2(size)) && found[p].x > 0.5; }\n"
+	"[numthreads(8, 8, 1)]\n"
+	"void main(uint3 id : SV_DispatchThreadID)\n"
+	"{\n"
+	"	int2 p = id.xy;\n"
+	"	if (behind != 0.0)\n"
+	"	{\n"
+	// (How far the gun has come since the frame before: as the nearest of its pixels says.)
+	"		int2 near = p;\n"
+	"		bool any_held = held(p);\n"
+	"		[loop] for (int out_by = 2; out_by <= 64 && !any_held; out_by *= 2)\n"
+	"			[loop] for (int k = 0; k < 8 && !any_held; k++)\n"
+	"			{\n"
+	"				near = p + ways[k] * out_by;\n"
+	"				any_held = held(near);\n"
+	"			}\n"
+	"		if (any_held) p -= int2(round(clamp(motion[near] * scale * behind, -64.0, 64.0)));\n"
+	"	}\n"
+	"	bool stays = false;\n"
+	"	[loop] for (int y = -wider; y <= wider && !stays; y++)\n"
+	"		[loop] for (int x = -wider; x <= wider && !stays; x++)\n"
+	"			stays = x * x + y * y <= wider * wider && held(p + int2(x, y));\n"
+	"	mask[id.xy] = stays ? 1.0 : 0.0;\n"
+	"}\n";
+struct SpreadTold
+{
+	float size[2], scale[2], behind;
+	int32_t wider;
+};
 // What that step is told, as its shader has it.
 struct MaskTold
 {
@@ -4031,6 +4077,15 @@ static bool g_smear_tried = false;
 // How strong (the menu's "Edge blur"): 0 off.
 static std::atomic<float> g_smear{0.0f};
 static std::atomic<uint64_t> g_smears{0};
+// Clean fast turns (the menu's; asked for on 2026-12-25): how far a fast turn may move the picture, in degrees. 0: any
+// distance. What is wrong in a warped picture (the made-up edge, the made-up scene beside the gun) is as wide as the
+// picture was moved, so past this the view is let lag a little instead. (Drawing the picture closer to put the edge off
+// the screen was tried in play the same day: the view was seen to zoom in and out with every turn, and it was taken out. Nor was filling the strip that the gun hid in the add-on in place
+// of NVIDIA's runtime any better: stretched, the scene bent beside the gun; unturned, its lines broke there.)
+static constexpr float CLEAN_MOST = 3.0f;
+static std::atomic<float> g_clean{0.0f};
+static ComPtr<ID3D12RootSignature> g_spread_signature;
+static ComPtr<ID3D12PipelineState> g_spread_pipeline;
 static ComPtr<ID3D12RootSignature> g_cover_signature, g_mask_signature, g_apart_signature, g_unhud_signature, g_swap_signature, g_last_signature;
 static ComPtr<ID3D12PipelineState> g_cover_pipeline, g_mask_pipeline, g_apart_pipeline, g_unhud_pipeline, g_swap_pipeline, g_last_pipeline;
 static ComPtr<ID3D12RootSignature> g_pq_scene_signature;
@@ -4067,6 +4122,9 @@ struct Shown
 };
 static Shown g_shown;
 static constexpr float DEFAULT_VIEWMODEL_METRES = 0.75f, DEFAULT_VIEWMODEL_REACH = 2.5f;
+// How much wider than the gun its mask is, in pixels of the frame's own (DLSS's input) size.
+static constexpr int DEFAULT_VIEWMODEL_WIDER = 2, VIEWMODEL_WIDER_MOST = 8;
+static std::atomic<int> g_gun_wider{DEFAULT_VIEWMODEL_WIDER};
 static constexpr const wchar_t *VIEWMODEL_FILE = L"framewarp-gun.txt";
 static std::atomic<float> g_gun_metres{DEFAULT_VIEWMODEL_METRES}, g_gun_reach{DEFAULT_VIEWMODEL_REACH};
 
@@ -4074,10 +4132,11 @@ static void load_viewmodel_distance(bool startup = false)
 {
 	const auto path = beside(VIEWMODEL_FILE);
 	float metres = DEFAULT_VIEWMODEL_METRES, reach = DEFAULT_VIEWMODEL_REACH;
+	int wider = DEFAULT_VIEWMODEL_WIDER;
 	if (FILE *file = _wfsopen(path.c_str(), L"rb", _SH_DENYNO))
 	{
 		// Keep the previous behaviour for explicit zero and invalid overrides.
-		const int read = fscanf(file, "%f %f", &metres, &reach);
+		const int read = fscanf(file, "%f %f %d", &metres, &reach, &wider);
 		if (read < 1 || !(metres > 0 && metres < 100))
 			metres = 0;
 		if (read < 2)
@@ -4088,6 +4147,9 @@ static void load_viewmodel_distance(bool startup = false)
 	}
 	else if (errno != ENOENT)
 		return; // A temporarily locked file is not a request to reset the distance.
+	wider = std::clamp(wider, 0, VIEWMODEL_WIDER_MOST);
+	if (g_gun_wider.exchange(wider) != wider || startup)
+		say("Frame Warp: the gun's mask is %d pixels wider than the gun (framewarp-gun.txt, the third number)", wider);
 	const bool changed = g_gun_metres.exchange(metres) != metres;
 	if (g_gun_reach.exchange(reach) != reach || changed || startup)
 		say("Frame Warp: what is nearer than %.3f metres is left out of the warp, and up to %.3f metres what stays with the view as it turns (framewarp-gun.txt; 0: nothing)",
@@ -4179,7 +4241,8 @@ static bool pass_objects()
 		return g_passes;
 	g_passes_tried = true;
 	if (!one_pass(COVER_SOURCE, sizeof(COVER_SOURCE) - 1, "cover", 2, g_cover_signature, g_cover_pipeline) ||
-		!one_pass(MASK_SOURCE, sizeof(MASK_SOURCE) - 1, "mask", 3, g_mask_signature, g_mask_pipeline, 2, sizeof(MaskTold) / 4) ||
+		!one_pass(MASK_SOURCE, sizeof(MASK_SOURCE) - 1, "mask", 3, g_mask_signature, g_mask_pipeline, 1, sizeof(MaskTold) / 4) ||
+		!one_pass(SPREAD_SOURCE, sizeof(SPREAD_SOURCE) - 1, "spread", 2, g_spread_signature, g_spread_pipeline, 1, sizeof(SpreadTold) / 4) ||
 		!one_pass(APART_SOURCE, sizeof(APART_SOURCE) - 1, "apart", 2, g_apart_signature, g_apart_pipeline) ||
 		!one_pass(UNHUD_SOURCE, sizeof(UNHUD_SOURCE) - 1, "unhud", 2, g_unhud_signature, g_unhud_pipeline) ||
 		!one_pass(SWAP_SOURCE, sizeof(SWAP_SOURCE) - 1, "swap", 3, g_swap_signature, g_swap_pipeline) ||
@@ -4193,8 +4256,8 @@ static bool pass_objects()
 		heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 		// (And for the black view: three for the picture of places, seven for the picture shown. Then four for the
 		// step that puts the game's frame under the HUD of a made picture, three for the edge's smear, and at 32 the
-		// five of the gun's mask.)
-		heap.NumDescriptors = 37;
+		// seven of the gun's mask.)
+		heap.NumDescriptors = 39;
 		heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 		if (FAILED(g_list_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&own.views))))
 			return false;
@@ -4650,9 +4713,10 @@ static void unfreeze()
 }
 
 // On `list`: the mask of `frame` from its depth (a texture the depth's size) and, if it has them, its
-// motion vectors. (More than once for a frame that is shown as more than one picture: with the same outcome.)
+// motion vectors. (More than once for a frame that is shown as more than one picture: what is found is the same, and
+// the mask is put where the gun is in a picture `behind` of a frame before it.)
 static bool work_out_mask(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap *views, uint32_t first, const Frame &frame, ID3D12Resource *depth, ID3D12Resource *motion,
-	float nearest, float reach)
+	float nearest, float reach, float behind = 0, int wider = 0)
 {
 	if (!pass_objects())
 		return false;
@@ -4717,9 +4781,13 @@ static bool work_out_mask(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap 
 	at.ptr += step;
 	device->CreateShaderResourceView(g_found[1].Get(), nullptr, at);
 	at.ptr += step;
-	device->CreateUnorderedAccessView(g_mask.Get(), nullptr, nullptr, at);
-	at.ptr += step;
 	device->CreateUnorderedAccessView(g_found[0].Get(), nullptr, nullptr, at);
+	at.ptr += step;
+	device->CreateShaderResourceView(g_found[0].Get(), nullptr, at);
+	at.ptr += step;
+	device->CreateShaderResourceView(motion, motion != nullptr ? nullptr : &none, at);
+	at.ptr += step;
+	device->CreateUnorderedAccessView(g_mask.Get(), nullptr, nullptr, at);
 	D3D12_GPU_DESCRIPTOR_HANDLE table = views->GetGPUDescriptorHandleForHeapStart();
 	table.ptr += static_cast<uint64_t>(first) * step;
 	list->SetDescriptorHeaps(1, &views);
@@ -4727,12 +4795,26 @@ static bool work_out_mask(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap 
 	list->SetPipelineState(g_mask_pipeline.Get());
 	list->SetComputeRootDescriptorTable(0, table);
 	list->SetComputeRoot32BitConstants(1, sizeof(told) / 4, &told, 0);
-	D3D12_RESOURCE_BARRIER barriers[2] = {transition(g_mask.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), transition(g_found[0].Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+	const uint32_t groups[2] = {static_cast<uint32_t>((desc.Width + 7) / 8), (desc.Height + 7) / 8};
+	D3D12_RESOURCE_BARRIER barriers[2] = {transition(g_found[0].Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+	list->ResourceBarrier(1, barriers);
+	list->Dispatch(groups[0], groups[1], 1);
+	SpreadTold spread = {};
+	memcpy(spread.size, told.size, sizeof(spread.size));
+	memcpy(spread.scale, told.scale, sizeof(spread.scale));
+	spread.behind = motion != nullptr && frame.has_motion ? behind : 0.0f;
+	spread.wider = wider;
+	table.ptr += 4ull * step;
+	list->SetComputeRootSignature(g_spread_signature.Get());
+	list->SetPipelineState(g_spread_pipeline.Get());
+	list->SetComputeRootDescriptorTable(0, table);
+	list->SetComputeRoot32BitConstants(1, sizeof(spread) / 4, &spread, 0);
+	barriers[0] = transition(g_found[0].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
+	barriers[1] = transition(g_mask.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	list->ResourceBarrier(2, barriers);
-	list->Dispatch(static_cast<uint32_t>((desc.Width + 7) / 8), (desc.Height + 7) / 8, 1);
+	list->Dispatch(groups[0], groups[1], 1);
 	barriers[0] = transition(g_mask.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
-	barriers[1] = transition(g_found[0].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
-	list->ResourceBarrier(2, barriers);
+	list->ResourceBarrier(1, barriers);
 	return true;
 }
 
@@ -5058,6 +5140,16 @@ static uint64_t report_to_aim_by(uint64_t newest, uint64_t floor, uint64_t now, 
 	return report;
 }
 
+// Clean fast turns: the camera to show in place of `wanted`.
+static Axes clean_aim(const Own &own, const Axes &wanted)
+{
+	if (!(own.clean > 0))
+		return wanted;
+	const double by[2] = {wrapped(heading_of(wanted.fwd) - heading_of(own.rendered.fwd)), pitch_of(wanted.fwd) - pitch_of(own.rendered.fwd)};
+	const double held[2] = {held_turn(by[0], own.lead[0], own.clean), held_turn(by[1], own.lead[1], own.clean)};
+	return held[0] == by[0] && held[1] == by[1] ? wanted : turned(wanted, held[0] - by[0], held[1] - by[1]);
+}
+
 // The warp's cameras once more, with the mouse as it is now (or as it was the input delay ago). (Under g_late_lock.)
 static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 {
@@ -5087,10 +5179,11 @@ static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 		turn[1] = own.per_count[1] * counts[1] + sticked[1];
 		turn[1] = (std::fabs(game_pitch) < steepest ? std::clamp(game_pitch + turn[1], -steepest, steepest) : game_pitch) - pitch;
 	}
-	const Axes target = turned(own.axes, turn[0], turn[1]);
+	const Axes wanted = turned(own.axes, turn[0], turn[1]);
 	// (Too far: the cameras stay as they were written at the present.)
-	if (!(between(own.axes.fwd, target.fwd) < 0.6))
+	if (!(between(own.axes.fwd, wanted.fwd) < 0.6))
 		return false;
+	const Axes target = own.extra ? wanted : clean_aim(own, wanted);
 	float rendered[16], aimed[16], both[32];
 	// To where the newest camera the game has handed over stands by now.
 	double moved[3] = {};
@@ -5120,7 +5213,7 @@ static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 	rec("A,%llu,%llu,%llu,%.7f,%.7f,%d\n", now, own.handed, used, turn[0], turn[1], own.extra ? 1 : 0);
 	if (own.extra)
 		return true;
-	const double by = between(own.axes.fwd, target.fwd), bare = between(turned(own.axes, -own.lead[0], -own.lead[1]).fwd, target.fwd);
+	const double by = between(own.axes.fwd, target.fwd), bare = between(turned(own.axes, -own.lead[0], -own.lead[1]).fwd, wanted.fwd);
 	g_final.count++;
 	g_final.sum += by;
 	g_final.most = std::max(g_final.most, by);
@@ -6964,8 +7057,8 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		turn[0] = 0.003;
 		turn[1] = 0;
 	}
-	const Axes target = turned(frame.axes, turn[0], turn[1]);
-	const double angle = between(from.fwd, target.fwd);
+	const Axes wanted = turned(frame.axes, turn[0], turn[1]);
+	const double angle = between(from.fwd, wanted.fwd);
 	if (!frozen && !(angle < 0.6))
 	{
 		g_stats.cut++;
@@ -7037,9 +7130,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	ID3D12GraphicsCommandList *list = g_list.Get();
 
 	float rendered[16], aimed[16];
-	views::displacement(orbit,from,target,moved);
 	world_to_view(from, rendered);
-	world_to_view_at(target, moved, aimed);
 	// (The projections: the one the picture was drawn with, and for the aimed camera the same seeing `zoom` degrees wider.)
 	const float *const clip_drawn = frozen ? g_frozen.view_to_clip : frame.view_to_clip;
 	float clip_aimed[16];
@@ -7051,6 +7142,9 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		for (const int i : {0, 5, 8, 9})
 			clip_aimed[i] *= by;
 	}
+	// Clean fast turns: not in a look at the warp itself, nor under the extra frames (which are there to turn further).
+	const float clean = testing || looking || frozen || g_black.load(std::memory_order_relaxed) || g_extra_fps.load(std::memory_order_relaxed) > 0 ? 0.0f :
+		g_clean.load(std::memory_order_relaxed);
 	WarpInputs in;
 	in.colour = g_colour.Get();
 	in.depth = depth.Get();
@@ -7066,18 +7160,24 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	in.targetViewToClip = clip_aimed;
 	// The cameras as they are now, in the buffer the card reads them from when it runs the warp.
 	float both[32];
-	Latewarp::buildMatrixBuffer(both, aimed, clip_aimed, rendered, clip_drawn);
 	EnterCriticalSection(&g_late_lock);
+	own.rendered = from;
+	own.clean = clean * 3.14159265358979 / 180.0;
+	own.lead[0] = lead[0];
+	own.lead[1] = lead[1];
+	memcpy(own.view_to_clip, clip_drawn, sizeof(own.view_to_clip));
+	const Axes target = clean_aim(own, wanted);
+	views::displacement(orbit, from, target, moved);
+	world_to_view_at(target, moved, aimed);
+	Latewarp::buildMatrixBuffer(both, aimed, clip_aimed, rendered, clip_drawn);
 	memcpy(own.map, both, sizeof(both));
 	own.profile = orbit;
 	own.axes = frame.axes;
-	own.rendered = from;
 	memcpy(own.clip_aimed, clip_aimed, sizeof(own.clip_aimed));
 	own.any_distance = frozen;
 	own.earlier_us = earlier_us;
 	if (fg >= 2)
 		(generated ? g_fg.warped : g_fg.warped_real)++;
-	memcpy(own.view_to_clip, clip_drawn, sizeof(own.view_to_clip));
 	own.per_count[0] = per_count[0];
 	own.per_count[1] = per_count[1];
 	own.base[0] = base[0];
@@ -7093,8 +7193,6 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	own.stick_floor_us = stick_floor_us;
 	own.again = !testing && (have_base || walking || stick_read);
 	own.moving = counts[0] != 0 || counts[1] != 0 || testing || walking || ahead || stick;
-	own.lead[0] = lead[0];
-	own.lead[1] = lead[1];
 	own.turn[0] = turn[0];
 	own.turn[1] = turn[1];
 	own.place = walking;
@@ -7223,7 +7321,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	// (The motion vectors only in Cyberpunk 2077, known by its planes' cameras: elsewhere this has not been tried.)
 	const float gun = g_gun_metres.load(std::memory_order_relaxed), reach = g_planes_hooked ? g_gun_reach.load(std::memory_order_relaxed) : 0.0f;
 	if (frame.profile.mode == views::First && !frozen && gun > 0 && frame.view_to_clip[11] == 1 && frame.view_to_clip[14] != 0 && pass_objects() &&
-		work_out_mask(list, own.views.Get(), 32, frame, depth.Get(), motion.Get(), gun, reach))
+		work_out_mask(list, own.views.Get(), 32, frame, depth.Get(), motion.Get(), gun, reach, static_cast<float>(1 - part), g_gun_wider.load(std::memory_order_relaxed)))
 	{
 		in.noWarpMask = g_mask.Get();
 		in.maskWidth = in.depthWidth;
@@ -7401,7 +7499,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		}
 		// A look at this warp, if one is wanted (in the self-test: of its 300th).
 		static bool looked = false;
-		if ((g_dump_made ? swap || unhud : hud) && !frozen && !rebuilt && angle > 0.002 && (g_dump == 1 || (testing && g_selftest <= 300 && g_dump == 0 && !looked)))
+		if ((g_dump_made ? swap || unhud || (bare && generated) : hud || (bare && !generated)) && !frozen && !rebuilt && angle > (testing ? 0.002 : 0.01) && (g_dump == 1 || (testing && g_selftest <= 300 && g_dump == 0 && !looked)))
 		{
 			ID3D12Resource *const pictures[6] = {g_colour.Get(), in.colour, in.uiColorAlpha, g_output.Get(), depth.Get(), hud_layer.Get()};
 			g_dump_projection[0] = frame.view_to_clip[10];
@@ -8835,6 +8933,16 @@ static void draw_settings(reshade::api::effect_runtime *)
 			ImGui::Text("Camera: %s%s",views::names[views::active.load()],views::usable.load() ? "" : " (prediction paused)");
 		else ImGui::TextUnformatted("Camera detection unavailable on this build.");
 	}
+	float clean = g_clean.load();
+	if (ImGui::SliderFloat("Clean fast turns", &clean, 0.0f, CLEAN_MOST, clean < 0.05f ? "off" : "%.1f deg"))
+		g_clean.store(clean < 0.05f ? 0.0f : std::clamp(clean, 0.0f, CLEAN_MOST));
+	if (ImGui::IsItemDeactivatedAfterEdit())
+	{
+		reshade::set_config_value(nullptr, "FrameWarp", "CleanTurns", g_clean.load());
+		say("Frame Warp: clean fast turns %.1f degrees (menu)", g_clean.load());
+	}
+	tip("How far a fast turn may move the picture. Lower = less ghosting around the gun and at the edges,\n"
+		"but the view trails the mouse a little until you slow down. 0 = off.");
 	float smear = g_smear.load();
 	if (ImGui::SliderFloat("Edge blur", &smear, 0.0f, 2.0f, smear < 0.05f ? "off" : "%.1f"))
 	{
@@ -9036,6 +9144,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	float smear = 0;
 	if (reshade::get_config_value(nullptr, "FrameWarp", "EdgeBlur", smear))
 		g_smear.store(smear < 0.05f ? 0.0f : std::clamp(smear, 0.0f, 2.0f));
+	float clean = 0;
+	if (reshade::get_config_value(nullptr, "FrameWarp", "CleanTurns", clean))
+		g_clean.store(clean < 0.05f ? 0.0f : std::clamp(clean, 0.0f, CLEAN_MOST));
 	int mult = 0;
 	if (reshade::get_config_value(nullptr, "FrameWarp", "FrameGenMult", mult))
 		g_fg_mult.store(mult >= 2 && mult <= FG_MULT_MOST ? mult : 0);
